@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -103,11 +104,59 @@ class ExtensionInjectionHelper(
   private val resolvedTabReplies = ConcurrentHashMap<String, Pair<String, WebView?>>()
   private val activePorts = ConcurrentHashMap<String, ActivePort>()
 
+  private val solverLeaseMutex = Any()
+  private val activeSolverSlot = AtomicInteger(-1)
+  private val solverLeaseUntilMs = AtomicLong(0L)
+  private val solverWaitQueue = ConcurrentLinkedQueue<Int>()
+
   var onExtensionLog: ((slotIndex: Int, message: String) -> Unit)? = null
 
   fun getBackgroundContainer(): FrameLayout = bgContainer
 
   fun hasWebRequestListeners(): Boolean = webRequestEnabledExts.isNotEmpty()
+
+  fun tryAcquireSolverLease(slotIndex: Int, leaseMs: Int = 18_000): Boolean {
+    if (slotIndex !in 0..3) return true
+    val now = System.currentTimeMillis()
+    val clampedLease = leaseMs.coerceIn(3_000, 30_000).toLong()
+    synchronized(solverLeaseMutex) {
+      val curSlot = activeSolverSlot.get()
+      if (curSlot != -1 && now > solverLeaseUntilMs.get()) {
+        activeSolverSlot.set(-1)
+        solverWaitQueue.remove(curSlot)
+      }
+      val active = activeSolverSlot.get()
+      if (active == slotIndex) {
+        solverLeaseUntilMs.set(now + clampedLease)
+        solverWaitQueue.remove(slotIndex)
+        return true
+      }
+      if (active == -1) {
+        val nextInQueue = solverWaitQueue.peek()
+        if (nextInQueue == null || nextInQueue == slotIndex) {
+          solverWaitQueue.remove(slotIndex)
+          activeSolverSlot.set(slotIndex)
+          solverLeaseUntilMs.set(now + clampedLease)
+          return true
+        }
+      }
+      if (!solverWaitQueue.contains(slotIndex)) {
+        solverWaitQueue.add(slotIndex)
+      }
+      return false
+    }
+  }
+
+  fun releaseSolverLease(slotIndex: Int) {
+    if (slotIndex !in 0..3) return
+    synchronized(solverLeaseMutex) {
+      solverWaitQueue.remove(slotIndex)
+      if (activeSolverSlot.get() == slotIndex) {
+        activeSolverSlot.set(-1)
+        solverLeaseUntilMs.set(0L)
+      }
+    }
+  }
 
   fun setActiveSlot(slotIndex: Int) {
     if (slotIndex in 0..3) {
@@ -500,7 +549,35 @@ class ExtensionInjectionHelper(
     val bytes = extensionRepo.readExtensionBytes(ext, relPath) ?: return null
     val mime = guessMimeType(relPath)
     val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json") "UTF-8" else null
-    return WebResourceResponse(mime, encoding, 200, "OK", corsHeaders, ByteArrayInputStream(bytes))
+    val lowerRel = relPath.lowercase(Locale.US)
+    val isCacheableAsset =
+      lowerRel.endsWith(".wasm") ||
+        lowerRel.endsWith(".ort") ||
+        lowerRel.endsWith(".onnx") ||
+        lowerRel.endsWith(".bin") ||
+        lowerRel.endsWith(".tflite") ||
+        lowerRel.endsWith(".js") ||
+        lowerRel.endsWith(".mjs")
+    val headers =
+      if (isCacheableAsset) {
+        corsHeaders + ("Cache-Control" to "public, max-age=300")
+      } else {
+        corsHeaders
+      }
+    return WebResourceResponse(mime, encoding, 200, "OK", headers, ByteArrayInputStream(bytes))
+  }
+
+  fun injectIntoActivePages() {
+    for (slot in pageWebViewRefs.indices) {
+      val wv = pageWebViewRefs[slot]?.get() ?: continue
+      val url = pageUrlRefs[slot]
+      if (url.startsWith("http://") || url.startsWith("https://")) {
+        wv.post {
+          injectMatchingScripts(wv, url, "document_start", slot)
+          injectMatchingScripts(wv, url, "document_idle", slot)
+        }
+      }
+    }
   }
 
   fun injectMatchingScripts(webView: WebView, url: String, runAt: String, slotIndex: Int) {
@@ -587,6 +664,7 @@ class ExtensionInjectionHelper(
   ): WebResourceResponse? {
     if (request.isForMainFrame) return null
     if (!request.method.equals("GET", ignoreCase = true)) return null
+    if (extensionRepo.extensions.value.none { it.enabled }) return null
     val url = request.url?.toString().orEmpty()
     val accept = request.requestHeaders["Accept"] ?: request.requestHeaders["accept"] ?: ""
     val lower = url.lowercase(Locale.US)
@@ -605,6 +683,7 @@ class ExtensionInjectionHelper(
         pathOnly.endsWith(".woff") ||
         pathOnly.endsWith(".woff2") ||
         pathOnly.endsWith(".wasm") ||
+        pathOnly.endsWith(".ort") ||
         pathOnly.endsWith(".mp3") ||
         pathOnly.endsWith(".wav") ||
         pathOnly.endsWith(".ogg") ||
@@ -632,7 +711,8 @@ class ExtensionInjectionHelper(
         lower.contains("hcaptcha.com") ||
         lower.contains("challenges.cloudflare.com") ||
         lower.contains("arkoselabs.com") ||
-        lower.contains("funcaptcha.com")
+        lower.contains("funcaptcha.com") ||
+        pathOnly.contains("captcha")
     val looksHtml =
       accept.contains("text/html", ignoreCase = true) ||
         isDocPath
@@ -644,6 +724,14 @@ class ExtensionInjectionHelper(
         extensionRepo.matchingRulesForUrl(url, runAtFilter = null, requireAllFrames = true))
         .distinctBy { it.first.id to it.second }
     if (allFrameRules.isEmpty()) return null
+
+    // Avoid intercepting arbitrary non-captcha <all_urls> iframes (such as Meta internal auth/telemetry iframes) with OkHttp.
+    val hasExplicitRule =
+      allFrameRules.any { (_, rule) ->
+        rule.matches.any { m -> m != "<all_urls>" && m != "*" && !m.startsWith("*://*/*") }
+      }
+    val hasDnrRewrite = fetchUrl != url
+    if (!isDocPath && !hasExplicitRule && !hasDnrRewrite) return null
 
     return runCatching {
       val headerMap = LinkedHashMap<String, String>()
@@ -831,7 +919,7 @@ class ExtensionInjectionHelper(
 
   private fun isScriptEsModule(rawJs: String, path: String): Boolean {
     if (path.endsWith(".mjs", ignoreCase = true)) return true
-    var stripped = rawJs.trimStart()
+    var stripped = rawJs.take(4096).trimStart()
     while (true) {
       val next =
         stripped
@@ -867,8 +955,8 @@ class ExtensionInjectionHelper(
     for (jsRel in jsFiles) {
       val cleanJs = jsRel.trimStart('/').removePrefix("./")
       if (cleanJs.isNotBlank()) {
-        val raw = extensionRepo.readExtensionFile(ext, cleanJs).orEmpty()
-        val isMod = isScriptEsModule(raw, cleanJs)
+        val head = extensionRepo.readExtensionFileHead(ext, cleanJs, 4096).orEmpty()
+        val isMod = isScriptEsModule(head, cleanJs)
         val typeAttr = if (isMod) " type=\"module\"" else ""
         append("<script$typeAttr$deferAttr src=\"https://ext-${ext.id}.local/$cleanJs\"></script>")
       }
@@ -1618,6 +1706,15 @@ class ExtensionInjectionHelper(
     }
 
     @JavascriptInterface
+    fun tryAcquireSolverLease(slotIndex: Int, leaseMs: Int): Boolean =
+      this@ExtensionInjectionHelper.tryAcquireSolverLease(slotIndex, leaseMs)
+
+    @JavascriptInterface
+    fun releaseSolverLease(slotIndex: Int) {
+      this@ExtensionInjectionHelper.releaseSolverLease(slotIndex)
+    }
+
+    @JavascriptInterface
     fun logMsg(slotIndex: Int, extName: String, msg: String) {
       if (msg.isNotBlank()) {
         onExtensionLog?.invoke(if (slotIndex in 0..3) slotIndex else 0, "[Ext:$extName] $msg")
@@ -1944,7 +2041,7 @@ class ExtensionInjectionHelper(
       lower.endsWith(".css") -> "text/css"
       lower.endsWith(".json") -> "application/json"
       lower.endsWith(".wasm") -> "application/wasm"
-      lower.endsWith(".onnx") || lower.endsWith(".bin") || lower.endsWith(".tflite") -> "application/octet-stream"
+      lower.endsWith(".ort") || lower.endsWith(".onnx") || lower.endsWith(".bin") || lower.endsWith(".tflite") -> "application/octet-stream"
       lower.endsWith(".png") -> "image/png"
       lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
       lower.endsWith(".gif") -> "image/gif"
@@ -1993,12 +2090,30 @@ class ExtensionInjectionHelper(
         var B = window.__UserExtBridge;
         var G = window.__UserExtGlobalBridge;
 
-        // Cap concurrency inside extension background/offscreen runtimes so ONNX/WASM doesn't overload 4-tab CPU/RAM
-        if (CTX_TYPE !== 'page') {
+        // Cap ORT/WASM thread count inside extension background/offscreen/bframe contexts (numThreads = ceil(2/2) = 1)
+        // so 4 tabs don't spawn 16 pthread workers or spike RAM/GPU, while keeping real anchor/page fingerprinting intact.
+        var __isSolverBframe = (typeof location !== 'undefined') && /\/recaptcha\/(api2|enterprise)\/bframe/i.test(location.pathname || '');
+        if (CTX_TYPE !== 'page' || __isSolverBframe) {
           try {
             Object.defineProperty(navigator, 'hardwareConcurrency', {
               get: function() { return 2; },
               configurable: true
+            });
+          } catch(_){}
+        }
+        if (__isSolverBframe && G && typeof G.releaseSolverLease === 'function' && !window['__userExtLeaseHooks_' + SLOT_IDX]) {
+          window['__userExtLeaseHooks_' + SLOT_IDX] = true;
+          try {
+            document.addEventListener('click', function(ev) {
+              var t = ev && ev.target;
+              if (t && t.closest && t.closest('#recaptcha-verify-button, #recaptcha-reload-button')) {
+                setTimeout(function() {
+                  try { G.releaseSolverLease(SLOT_IDX); } catch(_){}
+                }, 40);
+              }
+            }, true);
+            window.addEventListener('pagehide', function() {
+              try { G.releaseSolverLease(SLOT_IDX); } catch(_){}
             });
           } catch(_){}
         }
@@ -2479,24 +2594,57 @@ class ExtensionInjectionHelper(
           window.Worker.prototype = OrigWorker.prototype;
         }
 
-        if (${if (ctxType == "page") "true" else "false"} && G && G.readExtFileBase64 && typeof window.fetch === 'function') {
+        if (${if (ctxType == "page") "true" else "false"} && G && typeof window.fetch === 'function') {
           var __pageOrigFetch = window.fetch;
           var __extOriginPrefix = 'https://ext-' + EXT_ID + '.local/';
+          var __waitSolverLease = function() {
+            if (!__isSolverBframe || !G.tryAcquireSolverLease) return Promise.resolve();
+            return new Promise(function(resolve) {
+              var deadlineAt = Date.now() + 24000;
+              var attempt = function() {
+                try {
+                  if (G.tryAcquireSolverLease(SLOT_IDX, 18000) || Date.now() >= deadlineAt) {
+                    resolve();
+                    return;
+                  }
+                } catch(_) {
+                  resolve();
+                  return;
+                }
+                setTimeout(attempt, 120);
+              };
+              attempt();
+            });
+          };
+          var __readExtFallback = function(rel) {
+            if (!G.readExtFileBase64) return Promise.reject(new Error('No extension asset fallback'));
+            var b64 = G.readExtFileBase64(EXT_ID, rel);
+            if (!b64) return Promise.reject(new Error('Extension asset not found: ' + rel));
+            var bin = atob(b64);
+            var arr = new Uint8Array(bin.length);
+            for (var bi = 0; bi < bin.length; bi++) arr[bi] = bin.charCodeAt(bi);
+            var lowRel = rel.toLowerCase().split('?')[0];
+            var cType = lowRel.endsWith('.json') ? 'application/json' : (lowRel.endsWith('.wasm') ? 'application/wasm' : (lowRel.endsWith('.js') || lowRel.endsWith('.mjs') ? 'application/javascript' : 'application/octet-stream'));
+            return Promise.resolve(new Response(arr.buffer, { status: 200, statusText: 'OK', headers: { 'Content-Type': cType } }));
+          };
           window.fetch = function(input, init) {
             var u = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
             if (u.indexOf(__extOriginPrefix) === 0) {
               var rel = u.slice(__extOriginPrefix.length);
-              try {
-                var b64 = G.readExtFileBase64(EXT_ID, rel);
-                if (b64) {
-                  var bin = atob(b64);
-                  var arr = new Uint8Array(bin.length);
-                  for (var bi = 0; bi < bin.length; bi++) arr[bi] = bin.charCodeAt(bi);
-                  var lowRel = rel.toLowerCase().split('?')[0];
-                  var cType = lowRel.endsWith('.json') ? 'application/json' : (lowRel.endsWith('.wasm') ? 'application/wasm' : (lowRel.endsWith('.js') || lowRel.endsWith('.mjs') ? 'application/javascript' : 'application/octet-stream'));
-                  return Promise.resolve(new Response(arr.buffer, { status: 200, statusText: 'OK', headers: { 'Content-Type': cType } }));
-                }
-              } catch(_){}
+              var lowPath = rel.toLowerCase().split('?')[0];
+              var isHeavyModel = lowPath.endsWith('.ort') || lowPath.endsWith('.onnx') || lowPath.endsWith('.tflite');
+              var runFetch = function() {
+                return __pageOrigFetch.call(window, u, init).then(function(resp) {
+                  if (resp && resp.ok) return resp;
+                  return __readExtFallback(rel);
+                }, function() {
+                  return __readExtFallback(rel);
+                });
+              };
+              if (isHeavyModel && __isSolverBframe) {
+                return __waitSolverLease().then(runFetch);
+              }
+              return runFetch();
             }
             return __pageOrigFetch.apply(window, arguments);
           };

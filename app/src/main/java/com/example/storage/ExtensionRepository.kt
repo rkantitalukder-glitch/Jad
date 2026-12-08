@@ -311,6 +311,24 @@ class ExtensionRepository(private val context: Context) {
     return readExtensionBytes(ext, relativePath)?.toString(Charsets.UTF_8)
   }
 
+  fun readExtensionFileHead(ext: InstalledExtension, relativePath: String, maxBytes: Int = 4096): String? {
+    val decoded = Uri.decode(relativePath.substringBefore('?').substringBefore('#'))
+    val clean = decoded.replace('\\', '/').trimStart('/').removePrefix("./")
+    if (clean.isBlank()) return null
+    val root = File(ext.directoryPath)
+    val file = File(root, clean)
+    if (!file.exists() || !file.isFile) return null
+    val canonicalRoot = root.canonicalPath + File.separator
+    if (!file.canonicalPath.startsWith(canonicalRoot)) return null
+    return runCatching {
+      file.inputStream().use { input ->
+        val buf = ByteArray(maxBytes)
+        val read = input.read(buf)
+        if (read <= 0) "" else String(buf, 0, read, Charsets.UTF_8)
+      }
+    }.getOrNull()
+  }
+
   fun readExtensionBytes(ext: InstalledExtension, relativePath: String): ByteArray? {
     val decoded = Uri.decode(relativePath.substringBefore('?').substringBefore('#'))
     val clean = decoded.replace('\\', '/').trimStart('/').removePrefix("./")

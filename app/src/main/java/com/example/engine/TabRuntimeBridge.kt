@@ -394,6 +394,7 @@ class TabRuntimeBridge(
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
               val safeUrl = url.orEmpty()
+              extHelper.releaseSolverLease(slotIndex)
               tabUrls.set(slotIndex, safeUrl)
               tabStatuses.set(slotIndex, "loading")
               extHelper.updatePageUrl(slotIndex, safeUrl)
@@ -449,6 +450,7 @@ class TabRuntimeBridge(
               view: WebView,
               detail: RenderProcessGoneDetail,
             ): Boolean {
+              extHelper.releaseSolverLease(slotIndex)
               appendLog(
                 slotIndex,
                 "WebView renderer recovered automatically (didCrash=${detail.didCrash()})",
@@ -564,6 +566,7 @@ class TabRuntimeBridge(
 
   fun wipeTab(slotIndex: Int) {
     ensureSlotInitialized(slotIndex)
+    extHelper.releaseSolverLease(slotIndex)
     scope.launch {
       stopTab(slotIndex)
       clearSlotSessionData(slotIndex)
@@ -595,6 +598,7 @@ class TabRuntimeBridge(
   fun destroyAll() {
     runCatching { context.applicationContext.unregisterComponentCallbacks(memoryCallback) }
     for (i in 0 until TAB_COUNT) {
+      extHelper.releaseSolverLease(i)
       extHelper.registerPageWebView(i, null)
       pageWebViews[i]?.let { wv ->
         pageContainers[i].removeView(wv)

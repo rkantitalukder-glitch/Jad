@@ -128,6 +128,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
       res.fold(
         onSuccess = { ext ->
           extHelper.syncBackgroundRunners()
+          extHelper.injectIntoActivePages()
           _statusBanner.value = "Installed ${ext.name} v${ext.version}"
         },
         onFailure = { err ->
@@ -140,6 +141,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
   fun toggleExtension(id: String) {
     extensionRepo.toggleExtension(id)
     extHelper.syncBackgroundRunners()
+    extHelper.injectIntoActivePages()
   }
 
   fun removeExtension(id: String) {
